@@ -112,6 +112,15 @@ with st.sidebar:
     st.title("🗂️ Табличный ассистент")
     if not API_KEY:
         st.warning("Не задан API_KEY: добавьте его в secrets.toml или переменные окружения.")
+    if st.button("🔌 Проверить связь с моделью"):
+        try:
+            client = OpenAI(base_url=BASE_URL, api_key=API_KEY)
+            r = client.chat.completions.create(model=MODEL,
+                messages=[{"role": "user", "content": "Ответь одним словом: работает?"}],
+                temperature=0.0)
+            st.success("Модель отвечает: " + r.choices[0].message.content.strip()[:80])
+        except Exception as e:
+            st.error(f"Ошибка связи: {e}")
     file = st.file_uploader("Загрузите CSV, TSV или XLSX", type=["csv", "tsv", "xlsx"])
     if file is not None and file.name not in st.session_state.tables:
         if file.name.endswith("xlsx"):
@@ -163,7 +172,8 @@ if prompt := st.chat_input("Что сделать с таблицей? Напр�
 
     with st.chat_message("assistant"):
         try:
-            resp = client.chat.completions.create(model=MODEL, messages=api_messages, temperature=0.2)
+            with st.spinner("Модель думает…"):
+                resp = client.chat.completions.create(model=MODEL, messages=api_messages, temperature=0.2)
             parsed = extract_json(resp.choices[0].message.content)
             answer = parsed.get("text", "")
             ops = parsed.get("ops", [])
@@ -178,4 +188,5 @@ if prompt := st.chat_input("Что сделать с таблицей? Напр�
             st.session_state.messages.append({"role": "assistant", "content": answer})
             st.rerun()
         except Exception as e:
-            st.session_state.messages.append({"role": "assistant", "content": f"Ошибка API: {e}"})
+            st.session_state.messages.append({"role": "assistant", "content": f"❌ Ошибка API: {type(e).__name__}: {e}"})
+            st.rerun()
