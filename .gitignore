@@ -1,2 +1,4 @@
-.streamlit/secrets.toml
-*.ipynb
+.env
+secrets.toml
+__pycache__/
+*.pyc

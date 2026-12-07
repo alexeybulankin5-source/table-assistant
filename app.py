@@ -1,4 +1,4 @@
-import io, json, os, time
+import io, json, os
 from datetime import datetime
 import pandas as pd
 import streamlit as st
@@ -39,11 +39,15 @@ SYSTEM_PROMPT = """Ты — ассистент по таблицам. Польз
 {"op":"describe"} — описательная статистика
 {"op":"rename_table","to":"Новое имя"}
 
-Правила:
+Строгие правила о структуре таблицы:
+- НИКОГДА не добавляйте колонки (add_column, compute), не переименовывайте и не удаляйте их, если пользователь НЕ попросил это явно и прямо.
+- Если пользователь задаёт вопрос о данных (сколько, какой максимум, как распределено) — НЕ меняйте таблицу: отвечайте только в text. Для визуального ответа можно plot или describe.
+- Создание новой таблицы (new_table) — только если пользователь явно просит создать таблицу или когда таблиц не существует.
+- Промежуточные вычисления выполняйте в уме, а не колонками в таблице.
+
+Прочие правила:
 - Имена колонок с пробелами внутри query/expr берите в обратные кавычки: `Единица измерения`
 - Даты в файлах — формат ДД.ММ.ГГГГ
-- Если таблиц нет или пользователь просит новую — начинайте со списка из new_table
-- Для "построй график" используйте plot с подходящим kind
 - Не выдумывайте несуществующие колонки; если данных не хватает — скажите об этом в text
 """
 
@@ -61,23 +65,21 @@ def try_parse_json(text: str):
     return None
 
 def ask_model(client, api_messages, first_text):
-    """Возвращает (parsed, text, попыток). Если первый ответ — не JSON, переспрашивает модель."""
     parsed = try_parse_json(first_text)
     if parsed is not None:
-        return parsed, first_text, 1
+        return parsed, 1
     retry_msgs = api_messages + [
         {"role": "assistant", "content": first_text},
         {"role": "user", "content": 'Это не валидный JSON. Ответь ещё раз СТРОГО одним JSON-объектом вида {"ops": [...], "text": "..."} без какого-либо другого текста.'},
     ]
     try:
         resp2 = client.chat.completions.create(model=MODEL, messages=retry_msgs, temperature=0.0)
-        second = resp2.choices[0].message.content
-        parsed2 = try_parse_json(second)
+        parsed2 = try_parse_json(resp2.choices[0].message.content)
         if parsed2 is not None:
-            return parsed2, second, 2
+            return parsed2, 2
     except Exception:
         pass
-    return {"ops": [], "text": "Модель вернула нечитаемый ответ, попробуйте переформулировать запрос."}, first_text, 1
+    return {"ops": [], "text": "Модель вернула нечитаемый ответ, попробуйте переформулировать запрос."}, 1
 
 def safe_astype(s: pd.Series, dt: str) -> pd.Series:
     if dt == "datetime":
@@ -89,10 +91,16 @@ def safe_astype(s: pd.Series, dt: str) -> pd.Series:
 AGG_FUNCS = {"sum": "sum", "mean": "mean", "count": "count",
              "min": "min", "max": "max", "median": "median"}
 
-def apply_ops(df, ops, tables):
+STRUCT_OPS = {"new_table", "add_column", "compute", "rename_column",
+              "drop_column", "merge", "astype", "pivot"}
+
+def apply_ops(df, ops, tables, locked=False):
     log, extras = [], []
     for op in ops:
         name = op.get("op")
+        if locked and name in STRUCT_OPS:
+            log.append(f"«{name}» заблокировано: включён запрет изменения структуры")
+            continue
         try:
             if name == "new_table":
                 df = pd.DataFrame(op.get("rows", []), columns=op.get("columns"))
@@ -260,6 +268,10 @@ with st.sidebar:
         except Exception as e:
             st.error(f"Не удалось прочитать файл: {e}")
 
+    lock_schema = st.checkbox("🔒 Запретить изменение структуры",
+        value=False,
+        help="Модель не сможет добавлять, переименовывать и удалять колонки, создавать таблицы и делать слияния. Анализ, фильтры и графики работают.")
+
     c1, c2 = st.columns(2)
     if c1.button("🧪 Демо-таблица", use_container_width=True):
         st.session_state.tables["Продажи (демо)"] = DEMO.copy()
@@ -307,12 +319,11 @@ with st.sidebar:
                     st.rerun()
 
     with st.expander("💡 Примеры команд"):
-        st.markdown("""- создай бюджет на месяц с колонками Категория, План, Факт
-- добавь колонку Сумма = Цена × Количество
+        st.markdown("""- сколько всего строк в таблице
+- покажи строки, где Цена больше 100
 - отсортируй по убыванию Суммы
 - построй столбчатую диаграмму Суммы по Товарам
-- сделай сводную: месяцы по строкам, категории по столбцам, суммы
-- объедини с таблицей «Поставщики» по колонке id""")
+- добавь колонку Сумма = Цена × Количество (только если хочется менять структуру)""")
 
 # ---------- Основная область ----------
 st.title("Работа с таблицей")
@@ -357,7 +368,7 @@ for m in st.session_state.messages:
     with st.chat_message(m["role"]):
         st.write(m["content"])
 
-if prompt := st.chat_input("Что сделать с таблицей? Например: «создай бюджет на месяц»"):
+if prompt := st.chat_input("Что сделать с таблицей? Например: «сколько строк, где Цена больше 100?»"):
     st.session_state.messages.append({"role": "user", "content": prompt})
     with st.chat_message("user"):
         st.write(prompt)
@@ -377,7 +388,7 @@ if prompt := st.chat_input("Что сделать с таблицей? Напр�
         try:
             with st.spinner("Модель думает…"):
                 resp = client.chat.completions.create(model=MODEL, messages=api_messages, temperature=0.2)
-            parsed, _, attempts = ask_model(client, api_messages, resp.choices[0].message.content)
+            parsed, attempts = ask_model(client, api_messages, resp.choices[0].message.content)
             if attempts > 1:
                 st.caption("Ответ модели был кривым — переспросил автоматически.")
             answer, ops = parsed.get("text", ""), parsed.get("ops", [])
@@ -389,7 +400,8 @@ if prompt := st.chat_input("Что сделать с таблицей? Напр�
                 add_version(tbl, f"До команды: «{prompt[:60]}»", st.session_state.tables[tbl])
                 st.session_state.undo.append((tbl, st.session_state.tables[tbl].copy()))
                 st.session_state.view = None
-                new_df, log, extras = apply_ops(st.session_state.tables[tbl], ops, st.session_state.tables)
+                new_df, log, extras = apply_ops(st.session_state.tables[tbl], ops,
+                                                st.session_state.tables, locked=lock_schema)
                 st.session_state.tables[tbl] = new_df
                 for ex in extras:
                     if ex["type"] in ("plot", "describe"):
