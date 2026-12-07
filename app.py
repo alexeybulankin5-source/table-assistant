@@ -1,4 +1,5 @@
-import io, json, os
+import io, json, os, time
+from datetime import datetime
 import pandas as pd
 import streamlit as st
 import altair as alt
@@ -33,27 +34,50 @@ SYSTEM_PROMPT = """Ты — ассистент по таблицам. Польз
 {"op":"head","n":10}
 {"op":"astype","column":"Цена","dtype":"float64"} — int64, float64, str, datetime
 {"op":"pivot","index":["Месяц"],"columns":["Категория"],"values":["Сумма"],"aggfunc":"sum"} — сводная таблица
-{"op":"merge","table":"имя_другой_таблицы","on":["id"],"how":"inner"} — join с другой загруженной таблицей; how: inner/left/right/outer
-{"op":"plot","kind":"bar","x":"Товар","y":["Сумма"],"title":"Продажи"} — kind: bar/line/area/scatter/pie; y может быть списком
-{"op":"describe"} — показать описательную статистику активной таблицы
+{"op":"merge","table":"имя_другой_таблицы","on":["id"],"how":"inner"} — how: inner/left/right/outer
+{"op":"plot","kind":"bar","x":"Товар","y":["Сумма"],"title":"Продажи"} — kind: bar/line/area/scatter/pie
+{"op":"describe"} — описательная статистика
 {"op":"rename_table","to":"Новое имя"}
 
 Правила:
 - Имена колонок с пробелами внутри query/expr берите в обратные кавычки: `Единица измерения`
-- Даты в файлах — формат ДД.ММ.ГГГГ; при astype datetime учитывайте это
-- Если таблиц нет вообще или пользователь просит новую — ВСЕГДА начинайте со списка из new_table
-- Для "построй график/диаграмму" используйте plot с подходящим kind
+- Даты в файлах — формат ДД.ММ.ГГГГ
+- Если таблиц нет или пользователь просит новую — начинайте со списка из new_table
+- Для "построй график" используйте plot с подходящим kind
 - Не выдумывайте несуществующие колонки; если данных не хватает — скажите об этом в text
 """
 
-def extract_json(text: str) -> dict:
+# ---------- JSON: парсинг с автоповтором ----------
+def try_parse_json(text: str):
     start, end = text.find("{"), text.rfind("}")
     if start == -1 or end == -1:
-        return {"ops": [], "text": text}
+        return None
     try:
-        return json.loads(text[start:end + 1])
+        obj = json.loads(text[start:end + 1])
+        if isinstance(obj, dict) and isinstance(obj.get("ops", []), list):
+            return obj
     except json.JSONDecodeError:
-        return {"ops": [], "text": text}
+        pass
+    return None
+
+def ask_model(client, api_messages, first_text):
+    """Возвращает (parsed, text, попыток). Если первый ответ — не JSON, переспрашивает модель."""
+    parsed = try_parse_json(first_text)
+    if parsed is not None:
+        return parsed, first_text, 1
+    retry_msgs = api_messages + [
+        {"role": "assistant", "content": first_text},
+        {"role": "user", "content": 'Это не валидный JSON. Ответь ещё раз СТРОГО одним JSON-объектом вида {"ops": [...], "text": "..."} без какого-либо другого текста.'},
+    ]
+    try:
+        resp2 = client.chat.completions.create(model=MODEL, messages=retry_msgs, temperature=0.0)
+        second = resp2.choices[0].message.content
+        parsed2 = try_parse_json(second)
+        if parsed2 is not None:
+            return parsed2, second, 2
+    except Exception:
+        pass
+    return {"ops": [], "text": "Модель вернула нечитаемый ответ, попробуйте переформулировать запрос."}, first_text, 1
 
 def safe_astype(s: pd.Series, dt: str) -> pd.Series:
     if dt == "datetime":
@@ -178,9 +202,38 @@ DEMO = pd.DataFrame({
     "Месяц": ["Декабрь"] * 6,
 })
 
+# ---------- Версии ----------
+MAX_VERSIONS = 30
+
+def add_version(name: str, label: str, df: pd.DataFrame):
+    hist = st.session_state.versions.setdefault(name, [])
+    hist.append({"label": f"{datetime.now().strftime('%H:%M:%S')} — {label}", "df": df.copy()})
+    if len(hist) > MAX_VERSIONS:
+        del hist[:len(hist) - MAX_VERSIONS]
+
+def build_report(df: pd.DataFrame, name: str, messages: list, versions: dict) -> bytes:
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as w:
+        df.to_excel(w, sheet_name="Данные", index=False)
+        try:
+            df.describe(include="all").to_excel(w, sheet_name="Статистика")
+        except Exception:
+            pass
+        if messages:
+            pd.DataFrame({"Роль": [m["role"] for m in messages],
+                          "Сообщение": [m["content"] for m in messages]}
+                         ).to_excel(w, sheet_name="Чат с ассистентом", index=False)
+        hist = versions.get(name, [])
+        if hist:
+            pd.DataFrame({"Версия": [v["label"] for v in hist],
+                          "Строк": [len(v["df"]) for v in hist],
+                          "Колонок": [len(v["df"].columns) for v in hist]}
+                         ).to_excel(w, sheet_name="История версий", index=False)
+    return buf.getvalue()
+
 # ---------- Состояние ----------
 for key, default in {"tables": {}, "active": None, "undo": [],
-                     "messages": [], "view": None}.items():
+                     "messages": [], "view": None, "versions": {}}.items():
     if key not in st.session_state:
         st.session_state[key] = default
 
@@ -203,6 +256,7 @@ with st.sidebar:
         try:
             st.session_state.tables[file.name] = read_table(file)
             st.session_state.active = file.name
+            add_version(file.name, f"Загрузка файла «{file.name}»", st.session_state.tables[file.name])
         except Exception as e:
             st.error(f"Не удалось прочитать файл: {e}")
 
@@ -210,9 +264,11 @@ with st.sidebar:
     if c1.button("🧪 Демо-таблица", use_container_width=True):
         st.session_state.tables["Продажи (демо)"] = DEMO.copy()
         st.session_state.active = "Продажи (демо)"
+        add_version("Продажи (демо)", "Демо-таблица", DEMO)
     if c2.button("🗑️ Сбросить всё", use_container_width=True):
         st.session_state.tables, st.session_state.active = {}, None
-        st.session_state.undo, st.session_state.messages, st.session_state.view = [], [], []
+        st.session_state.undo, st.session_state.messages = [], []
+        st.session_state.view, st.session_state.versions = None, {}
 
     if st.session_state.tables:
         if st.session_state.active not in st.session_state.tables:
@@ -227,18 +283,35 @@ with st.sidebar:
         if st.button("❌ Удалить активную таблицу"):
             del st.session_state.tables[st.session_state.active]
             st.session_state.undo = [u for u in st.session_state.undo if u[0] != st.session_state.active]
+            st.session_state.versions.pop(st.session_state.active, None)
             st.session_state.active = list(st.session_state.tables)[0] if st.session_state.tables else None
             st.session_state.view = None
             st.rerun()
+
+        with st.expander("🕘 История версий"):
+            hist = st.session_state.versions.get(st.session_state.active, [])
+            if not hist:
+                st.caption("История пуста — каждое действие сохраняет версию автоматически.")
+            else:
+                labels = [f"{i + 1}. {v['label']}" for i, v in enumerate(hist)]
+                pick = st.selectbox("Версия для восстановления", labels, index=len(labels) - 1)
+                if st.button("Восстановить эту версию"):
+                    v = hist[labels.index(pick)]
+                    add_version(st.session_state.active, f"Откат к версии «{pick}»",
+                                st.session_state.tables[st.session_state.active])
+                    st.session_state.tables[st.session_state.active] = v["df"].copy()
+                    st.session_state.view = None
+                    st.rerun()
+                if st.button("Очистить историю"):
+                    st.session_state.versions[st.session_state.active] = []
+                    st.rerun()
 
     with st.expander("💡 Примеры команд"):
         st.markdown("""- создай бюджет на месяц с колонками Категория, План, Факт
 - добавь колонку Сумма = Цена × Количество
 - отсортируй по убыванию Суммы
 - построй столбчатую диаграмму Суммы по Товарам
-- круговая диаграмма долей по Категориям
 - сделай сводную: месяцы по строкам, категории по столбцам, суммы
-- покажи статистику по числовым колонкам
 - объедини с таблицей «Поставщики» по колонке id""")
 
 # ---------- Основная область ----------
@@ -249,7 +322,7 @@ else:
     df = st.session_state.tables[st.session_state.active]
 
     view = st.session_state.view
-    if view and view.get("type") == "plot" and st.session_state.active in st.session_state.tables:
+    if view and view.get("type") == "plot":
         render_plot(view, df)
     if view and view.get("type") == "describe":
         st.subheader("📊 Описательная статистика")
@@ -261,11 +334,12 @@ else:
         edited = st.data_editor(df, key=f"ed_{st.session_state.active}", num_rows="dynamic",
                                 use_container_width=True)
         if not edited.equals(df):
+            add_version(st.session_state.active, "Ручная правка", df)
             st.session_state.undo.append((st.session_state.active, df.copy()))
             st.session_state.tables[st.session_state.active] = edited
             st.rerun()
 
-    b1, b2 = st.columns(2)
+    b1, b2, b3 = st.columns(3)
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as writer:
         df.to_excel(writer, index=False)
@@ -273,6 +347,10 @@ else:
                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
     b2.download_button("⬇️ Скачать .csv", df.to_csv(index=False).encode("utf-8-sig"),
                        file_name="table.csv", mime="text/csv")
+    report = build_report(df, st.session_state.active, st.session_state.messages, st.session_state.versions)
+    b3.download_button("📄 Скачать отчёт", report, file_name="report.xlsx",
+                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                       help="Таблица + статистика + вся переписка с ассистентом + список версий")
 
 # ---------- Чат с моделью ----------
 for m in st.session_state.messages:
@@ -299,25 +377,26 @@ if prompt := st.chat_input("Что сделать с таблицей? Напр�
         try:
             with st.spinner("Модель думает…"):
                 resp = client.chat.completions.create(model=MODEL, messages=api_messages, temperature=0.2)
-            parsed = extract_json(resp.choices[0].message.content)
+            parsed, _, attempts = ask_model(client, api_messages, resp.choices[0].message.content)
+            if attempts > 1:
+                st.caption("Ответ модели был кривым — переспросил автоматически.")
             answer, ops = parsed.get("text", ""), parsed.get("ops", [])
             if ops:
                 if st.session_state.active is None:
                     st.session_state.active = "Новая таблица"
                     st.session_state.tables[st.session_state.active] = pd.DataFrame()
-                st.session_state.undo.append((st.session_state.active,
-                                              st.session_state.tables[st.session_state.active].copy()))
+                tbl = st.session_state.active
+                add_version(tbl, f"До команды: «{prompt[:60]}»", st.session_state.tables[tbl])
+                st.session_state.undo.append((tbl, st.session_state.tables[tbl].copy()))
                 st.session_state.view = None
-                new_df, log, extras = apply_ops(st.session_state.tables[st.session_state.active],
-                                                ops, st.session_state.tables)
-                st.session_state.tables[st.session_state.active] = new_df
+                new_df, log, extras = apply_ops(st.session_state.tables[tbl], ops, st.session_state.tables)
+                st.session_state.tables[tbl] = new_df
                 for ex in extras:
-                    if ex["type"] == "plot":
-                        st.session_state.view = ex
-                    elif ex["type"] == "describe":
+                    if ex["type"] in ("plot", "describe"):
                         st.session_state.view = ex
                     elif ex["type"] == "rename_table" and ex.get("to"):
-                        st.session_state.tables[ex["to"]] = st.session_state.tables.pop(st.session_state.active)
+                        st.session_state.versions[ex["to"]] = st.session_state.versions.pop(tbl, [])
+                        st.session_state.tables[ex["to"]] = st.session_state.tables.pop(tbl)
                         st.session_state.active = ex["to"]
                 if log:
                     answer += "\n⚠️ " + "; ".join(log)
