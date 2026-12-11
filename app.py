@@ -16,6 +16,14 @@ CUSTOM_CSS = ('<style>'
               '</style>')
 st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
 
+# ---------- Настройки API ----------
+BASE_URL = st.secrets.get("BASE_URL", os.getenv("BASE_URL", "https://llm.api.cloud.yandex.net/compatible-mode/v1"))
+API_KEY  = st.secrets.get("API_KEY",  os.getenv("API_KEY", ""))
+FOLDER_ID = st.secrets.get("FOLDER_ID", os.getenv("FOLDER_ID", ""))
+MODEL = st.secrets.get("MODEL", os.getenv("MODEL", "yandexgpt-5.1"))
+if "://" not in MODEL and FOLDER_ID:
+    MODEL = f"gpt://{FOLDER_ID}/{MODEL}"
+
 INSTR_MD = """### 1. Начало работы
 - Загрузите CSV, TSV или XLSX через панель слева — или нажмите «🧪 Демо-таблица».
 - Или напишите в чате: «создай таблицу с колонками Товар, Цена, Количество» — модель соберёт её сама.
