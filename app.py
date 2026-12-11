@@ -122,7 +122,7 @@ SYSTEM_PROMPT = """Ты — ассистент по таблицам. Польз
 Прочие правила:
 - Имена колонок с пробелами внутри query/expr берите в обратные кавычки: `Единица измерения`
 - Даты в файлах — формат ДД.ММ.ГГГГ
-- Не выдумывайте несуществующие колонки; если данных не хватает — скажите об этом в text"""
+- Не выдумывайте несуществующие колонки. Прежде чем вызывать aggregate, groupby_agg, sort, pivot или filter, сверьте имена колонок со схемой таблицы и используйте ТОЧНЫЕ имена. Если нужной колонки нет — НЕ вызывайте операцию, а объясните в text, какие колонки доступны."""
 
 # ---------- JSON: парсинг с автоповтором ----------
 def try_parse_json(text: str):
@@ -216,6 +216,12 @@ def make_diff(before, after):
         parts.append("размер и набор колонок не изменились" if cb == ca else "изменён порядок колонок")
     return "; ".join(parts)
 
+def missing_cols(df, cols):
+    return [c for c in cols if c is not None and c not in df.columns]
+
+def _miss_msg(miss, df):
+    return f"Колонки не найдены: {', '.join(miss)}. В таблице есть: {', '.join(map(str, df.columns)) or '—'}"
+
 def apply_ops(df, ops, tables, locked=False):
     log, extras = [], []
     for op in ops:
@@ -227,37 +233,70 @@ def apply_ops(df, ops, tables, locked=False):
             if name == "new_table":
                 df = pd.DataFrame(op.get("rows", []), columns=op.get("columns"))
             elif name == "aggregate":
-                extras.append({"type": "aggregate", "op": op})
+                miss = missing_cols(df, list(op.get("aggs") or {}) + list(op.get("group_by") or []))
+                if miss:
+                    log.append(_miss_msg(miss, df))
+                else:
+                    extras.append({"type": "aggregate", "op": op})
             elif name == "add_column":
                 df[op["name"]] = op.get("values")
             elif name == "compute":
                 df = df.assign(**{op["name"]: df.eval(op["expr"])})
             elif name == "rename_column":
-                df = df.rename(columns={op["from"]: op["to"]})
+                if missing_cols(df, [op.get("from")]):
+                    log.append(_miss_msg([op["from"]], df))
+                else:
+                    df = df.rename(columns={op["from"]: op["to"]})
             elif name == "drop_column":
-                df = df.drop(columns=op["columns"])
+                miss = missing_cols(df, op.get("columns") or [])
+                if miss:
+                    log.append(_miss_msg(miss, df))
+                else:
+                    df = df.drop(columns=op["columns"])
             elif name == "fill_na":
-                df[op["column"]] = df[op["column"]].fillna(op.get("value"))
+                if missing_cols(df, [op.get("column")]):
+                    log.append(_miss_msg([op["column"]], df))
+                else:
+                    df[op["column"]] = df[op["column"]].fillna(op.get("value"))
             elif name == "set_value":
-                idx = df.query(op["where"]).index if op.get("where") else df.index
-                df.loc[idx, op["column"]] = op["value"]
+                if missing_cols(df, [op.get("column")]):
+                    log.append(_miss_msg([op["column"]], df))
+                else:
+                    idx = df.query(op["where"]).index if op.get("where") else df.index
+                    df.loc[idx, op["column"]] = op["value"]
             elif name == "filter":
                 df = df.query(op["query"]).reset_index(drop=True)
             elif name == "sort":
-                df = df.sort_values(by=op["by"], ascending=op.get("ascending", True)).reset_index(drop=True)
+                miss = missing_cols(df, op.get("by") or [])
+                if miss:
+                    log.append(_miss_msg(miss, df))
+                else:
+                    df = df.sort_values(by=op["by"], ascending=op.get("ascending", True)).reset_index(drop=True)
             elif name == "groupby_agg":
-                aggs = {k: AGG_FUNCS.get(v, v) for k, v in op["aggs"].items()}
-                df = df.groupby(op["by"], dropna=False).agg(aggs).reset_index()
+                miss = missing_cols(df, list(op.get("by") or []) + list(op.get("aggs") or {}))
+                if miss:
+                    log.append(_miss_msg(miss, df))
+                else:
+                    aggs = {k: AGG_FUNCS.get(v, v) for k, v in op["aggs"].items()}
+                    df = df.groupby(op["by"], dropna=False).agg(aggs).reset_index()
             elif name == "drop_duplicates":
                 df = df.drop_duplicates(subset=op.get("subset")).reset_index(drop=True)
             elif name == "head":
                 df = df.head(op.get("n", 10)).reset_index(drop=True)
             elif name == "astype":
-                df[op["column"]] = safe_astype(df[op["column"]], op["dtype"])
+                if missing_cols(df, [op.get("column")]):
+                    log.append(_miss_msg([op["column"]], df))
+                else:
+                    df[op["column"]] = safe_astype(df[op["column"]], op["dtype"])
             elif name == "pivot":
-                func = AGG_FUNCS.get(op.get("aggfunc", "sum"), "sum")
-                df = df.pivot_table(index=op["index"], columns=op.get("columns"),
-                                    values=op.get("values"), aggfunc=func).reset_index()
+                miss = missing_cols(df, list(op.get("index") or []) + list(op.get("columns") or [])
+                                        + list(op.get("values") or []))
+                if miss:
+                    log.append(_miss_msg(miss, df))
+                else:
+                    func = AGG_FUNCS.get(op.get("aggfunc", "sum"), "sum")
+                    df = df.pivot_table(index=op["index"], columns=op.get("columns"),
+                                        values=op.get("values"), aggfunc=func).reset_index()
             elif name == "merge":
                 other = tables.get(op["table"])
                 if other is None:
@@ -604,7 +643,9 @@ if prompt := st.chat_input("Что сделать с таблицей? Напр�
                             res = aggregate_result(ex["op"], new_df)
                             answer += "\n\nКак посчитано:\n" + res.to_string(index=False)
                         except Exception as e:
-                            answer += f"\n\nНе удалось посчитать: {e}"
+                            cols = ", ".join(map(str, new_df.columns)) or "таблица пуста"
+                            answer += (f"\n\nНе удалось посчитать ({e}). Колонки таблицы: {cols}. "
+                                       "Назовите колонку точно так, как она записана.")
                     elif ex["type"] == "rename_table" and ex.get("to"):
                         st.session_state.versions[ex["to"]] = st.session_state.versions.pop(tbl, [])
                         st.session_state.tables[ex["to"]] = st.session_state.tables.pop(tbl)
