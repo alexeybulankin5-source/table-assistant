@@ -1,4 +1,4 @@
-import io, json, os
+import io, json, os, re
 from datetime import datetime
 import pandas as pd
 import streamlit as st
@@ -89,7 +89,7 @@ SYSTEM_PROMPT = """Ты — Алиса, табличный ассистент. �
 {"ops": [...], "text": "краткое объяснение по-русски"}
 
 Доступные операции (можно несколько подряд в списке ops):
-{"op":"new_table","columns":["A","B"],"rows":[["a",1]]} — создать таблицу с нуля
+{"op":"new_table","columns":["A","B"],"rows":[["a",1]],"name":"Бюджет"} — создать таблицу с нуля; name необязателен. Если таблицы уже существуют, ОБЯЗАТЕЛЬНО указывайте name — приложение создаст отдельную таблицу, активная не пострадает
 {"op":"aggregate","aggs":{"Цена":"sum"},"group_by":["Категория"]} — посчитать агрегаты; таблицу НЕ меняет, результат покажет приложение. group_by необязателен. Функции: sum, mean, count, min, max, median, std, nunique. Можно несколько агрегатов: {"Цена":"sum","id":"count"}
 {"op":"add_column","name":"X","values":[...]} — добавить колонку; values той же длины, что таблица, или null
 {"op":"compute","name":"X","expr":"Цена * Количество"} — вычисляемая колонка (pandas eval)
@@ -114,7 +114,7 @@ SYSTEM_PROMPT = """Ты — Алиса, табличный ассистент. �
 - Любой вопрос с подсчётом («сколько», «какая сумма», «итоги», «среднее», «максимум») — это операция aggregate, а НЕ устный счёт. Приложение посчитает локально и точно; результат подставьте в text. Таблицу при этом не меняйте.
 - Группировка (groupby_agg), сводные (pivot) и фильтрация меняют таблицу — применяйте их ТОЛЬКО когда пользователь явно просит преобразовать таблицу: «сгруппируй», «сделай сводную», «оставь только». Вопросы вида «посчитай», «итоги», «сколько» — это НЕ запрос на группировку, для них aggregate.
 - Если запрос неоднозначен (несколько подходящих колонок, непонятно что считать) — задайте уточняющий вопрос в text и верните ops: [] НЕ угадывайте.
-- Создание новой таблицы (new_table) — если пользователь явно просит создать таблицу или когда таблиц не существует.
+- Создание новой таблицы (new_table) — только если пользователь явно просит создать таблицу. Если таблицы уже есть, укажите name, чтобы создать ОТДЕЛЬНУЮ таблицу, а не перезаписать активную.
 - Если пользователь просит «таблицу в Word», «таблицу в Excel» или файл таблицы — это запрос на создание таблицы: создайте её через new_table (уточните в text колонки и данные, если пользователь их не назвал) и добавьте в text: «таблица создана — скачайте её кнопкой "Скачать .xlsx" или "Скачать .csv" под таблицей». Сами файлы Word (.docx) приложение не делает — об этом тоже скажите в text.
 - Промежуточные вычисления выполняйте через aggregate, а не колонками в таблице.
 
@@ -224,6 +224,52 @@ def missing_cols(df, cols):
 def _miss_msg(miss, df):
     return f"Колонки не найдены: {', '.join(miss)}. В таблице есть: {', '.join(map(str, df.columns)) or '—'}"
 
+def humanize_error(e, df):
+    m = re.search(r"name '(.+?)' is not defined", str(e))
+    if m:
+        return _miss_msg([m.group(1)], df)
+    return str(e)[:200]
+
+def finalize_extras(extras, df, answer, tbl):
+    view, renames, new_tables = None, [], []
+    for ex in extras:
+        t = ex["type"]
+        if t in ("plot", "describe"):
+            view = ex
+        elif t == "aggregate":
+            try:
+                res = aggregate_result(ex["op"], df)
+                if len(res) > 20:
+                    answer += f"\n\nКак посчитано (первые 20 из {len(res)}):\n" + res.head(20).to_string(index=False)
+                else:
+                    answer += "\n\nКак посчитано:\n" + res.to_string(index=False)
+            except Exception as e:
+                cols = ", ".join(map(str, df.columns)) or "таблица пуста"
+                answer += (f"\n\nНе смогла посчитать — колонка не нашлась ({e}). В таблице есть: {cols}. "
+                           "Назовите колонку точно так, как она записана — и я всё посчитаю.")
+        elif t == "rename_table" and ex.get("to"):
+            renames.append((tbl, ex["to"]))
+        elif t == "new_table":
+            new_tables.append((ex.get("name"), ex.get("df")))
+    if view:
+        st.session_state.view = view
+    for old, new in renames:
+        st.session_state.versions[new] = st.session_state.versions.pop(old, [])
+        st.session_state.tables[new] = st.session_state.tables.pop(old)
+        st.session_state.active = new
+    for tname, tdf in new_tables:
+        if tdf is None:
+            continue
+        name = tname or f"Таблица {len(st.session_state.tables) + 1}"
+        base, k = name, 2
+        while name in st.session_state.tables:
+            name = f"{base} ({k})"
+            k += 1
+        st.session_state.tables[name] = tdf
+        st.session_state.active = name
+        answer += f"\nСоздала отдельную таблицу «{name}» — переключила вас на неё."
+    return answer
+
 def apply_ops(df, ops, tables, locked=False):
     log, extras = [], []
     for op in ops:
@@ -233,7 +279,15 @@ def apply_ops(df, ops, tables, locked=False):
             continue
         try:
             if name == "new_table":
-                df = pd.DataFrame(op.get("rows", []), columns=op.get("columns"))
+                rows = op.get("rows", [])
+                if rows and isinstance(rows[0], dict):
+                    new_df = pd.DataFrame(rows)
+                else:
+                    new_df = pd.DataFrame(rows, columns=op.get("columns"))
+                if not df.columns.any():
+                    df = new_df
+                else:
+                    extras.append({"type": "new_table", "df": new_df, "name": op.get("name")})
             elif name == "aggregate":
                 miss = missing_cols(df, list(op.get("aggs") or {}) + list(op.get("group_by") or []))
                 if miss:
@@ -314,7 +368,7 @@ def apply_ops(df, ops, tables, locked=False):
             else:
                 log.append(f"Неизвестная операция: {name}")
         except Exception as e:
-            log.append(f"Ошибка в «{name}»: {e}")
+            log.append(f"Ошибка в «{name}»: {humanize_error(e, df)}")
     return df, log, extras
 
 def tables_summary(tables: dict, active: str) -> str:
@@ -365,6 +419,17 @@ def read_table(file) -> pd.DataFrame:
     if text is None:
         text = raw.decode("utf-8", errors="replace")
     sep = "\t" if lname.endswith("tsv") else None
+    if sep is None:
+        sample = text[:4096]
+        best, best_cols = ",", 0
+        for cand in (";", ",", "\t", "|"):
+            try:
+                n = len(pd.read_csv(io.StringIO(sample), sep=cand, nrows=5, engine="python").columns)
+            except Exception:
+                n = 0
+            if n > best_cols:
+                best, best_cols = cand, n
+        sep = best
     return pd.read_csv(io.StringIO(text), sep=sep, engine="python")
 
 DEMO = pd.DataFrame({
@@ -383,6 +448,13 @@ def add_version(name: str, label: str, df: pd.DataFrame):
     hist.append({"label": f"{datetime.now().strftime('%H:%M:%S')} — {label}", "df": df.copy()})
     if len(hist) > MAX_VERSIONS:
         del hist[:len(hist) - MAX_VERSIONS]
+
+MAX_UNDO = 20
+
+def push_undo(tbl: str, df: pd.DataFrame):
+    st.session_state.undo.append((tbl, df.copy()))
+    if len(st.session_state.undo) > MAX_UNDO:
+        del st.session_state.undo[:len(st.session_state.undo) - MAX_UNDO]
 
 def build_report(df: pd.DataFrame, name: str, messages: list, versions: dict) -> bytes:
     buf = io.BytesIO()
@@ -403,18 +475,6 @@ def build_report(df: pd.DataFrame, name: str, messages: list, versions: dict) ->
                           "Колонок": [len(v["df"].columns) for v in hist]}
                          ).to_excel(w, sheet_name="История версий", index=False)
     return buf.getvalue()
-
-def run_ops_on_table(tbl: str, ops: list, locked: bool):
-    before = st.session_state.tables[tbl].copy()
-    add_version(tbl, "Перед командой", before)
-    st.session_state.undo.append((tbl, before))
-    st.session_state.view = None
-    new_df, log, extras = apply_ops(st.session_state.tables[tbl], ops,
-                                    st.session_state.tables, locked=locked)
-    st.session_state.tables[tbl] = new_df
-    diff = make_diff(before, new_df)
-    st.session_state.last_diff = diff
-    return log, extras
 
 # ---------- Состояние ----------
 for key, default in {"tables": {}, "active": None, "undo": [], "messages": [],
@@ -438,17 +498,20 @@ with st.sidebar:
             st.error(f"Ошибка связи: {e}")
 
     file = st.file_uploader("Загрузите CSV, TSV или XLSX", type=["csv", "tsv", "xlsx"])
-    if file is not None and file.name not in st.session_state.tables:
-        try:
-            st.session_state.tables[file.name] = read_table(file)
-            st.session_state.active = file.name
-            add_version(file.name, f"Загрузка файла «{file.name}»", st.session_state.tables[file.name])
-        except Exception as e:
-            st.error(f"Не удалось прочитать файл: {e}")
+    if file is not None:
+        if file.name not in st.session_state.tables:
+            try:
+                st.session_state.tables[file.name] = read_table(file)
+                st.session_state.active = file.name
+                add_version(file.name, f"Загрузка файла «{file.name}»", st.session_state.tables[file.name])
+            except Exception as e:
+                st.error(f"Не удалось прочитать файл: {e}")
+        else:
+            st.info(f"Файл «{file.name}» уже загружен — таблица с этим именем уже есть.")
 
     lock_schema = st.checkbox("🔒 Запретить изменение структуры",
         value=False,
-        help="Модель не сможет добавлять, переименовывать и удалять колонки, создавать таблицы, делать слияния, сводтаблицы и группировки. Анализ, подсчёты, фильтры и графики работают.")
+        help="Модель не сможет добавлять, переименовывать и удалять колонки, создавать таблицы, делать слияния, сводные таблицы и группировки. Анализ, подсчёты, фильтры и графики работают.")
 
     c1, c2 = st.columns(2)
     if c1.button("🧪 Демо-таблица", use_container_width=True):
@@ -460,6 +523,7 @@ with st.sidebar:
         st.session_state.undo, st.session_state.messages = [], []
         st.session_state.view, st.session_state.versions = None, {}
         st.session_state.pending, st.session_state.last_diff = None, None
+        st.session_state.pop("report_ready", None)
 
     if st.session_state.tables:
         if st.session_state.active not in st.session_state.tables:
@@ -527,17 +591,18 @@ else:
                 if tbl in st.session_state.tables:
                     before = st.session_state.tables[tbl].copy()
                     add_version(tbl, "Перед подтверждённой командой", before)
-                    st.session_state.undo.append((tbl, before))
+                    push_undo(tbl, before)
                     st.session_state.view = None
                     new_df, log, extras = apply_ops(before, p["ops"],
                                                     st.session_state.tables, locked=p["locked"])
                     st.session_state.tables[tbl] = new_df
                     st.session_state.last_diff = make_diff(before, new_df)
+                    extra_answer = finalize_extras(extras, new_df, p["answer"], tbl)
                     note = ""
                     if log:
                         note = "\n⚠️ " + "; ".join(log)
                     st.session_state.messages.append({"role": "assistant",
-                        "content": "Команда применена после подтверждения. " + p["answer"] + note})
+                        "content": "Применила после подтверждения. " + extra_answer + note})
                     st.session_state.pending = None
                     st.rerun()
                 else:
@@ -564,7 +629,7 @@ else:
                                 use_container_width=True)
         if not edited.equals(df):
             add_version(st.session_state.active, "Ручная правка", df)
-            st.session_state.undo.append((st.session_state.active, df.copy()))
+            push_undo(st.session_state.active, df)
             st.session_state.tables[st.session_state.active] = edited
             st.session_state.last_diff = make_diff(df, edited)
             st.rerun()
@@ -577,10 +642,16 @@ else:
                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
     b2.download_button("⬇️ Скачать .csv", df.to_csv(index=False).encode("utf-8-sig"),
                        file_name="table.csv", mime="text/csv")
-    report = build_report(df, st.session_state.active, st.session_state.messages, st.session_state.versions)
-    b3.download_button("📄 Скачать отчёт", report, file_name="report.xlsx",
-                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                       help="Таблица + статистика + вся переписка с ассистентом + список версий")
+    with b3:
+        with st.expander("📄 Отчёт"):
+            if st.button("Собрать отчёт", key="build_report_btn"):
+                st.session_state.report_ready = build_report(
+                    df, st.session_state.active, st.session_state.messages, st.session_state.versions)
+                st.success("Отчёт собран — можно скачивать")
+            if st.session_state.get("report_ready"):
+                st.download_button("⬇️ Скачать отчёт", st.session_state.report_ready, file_name="report.xlsx",
+                                   mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                   help="Таблица + статистика + вся переписка с ассистентом + список версий")
 
 # ---------- Чат с моделью ----------
 for m in st.session_state.messages:
@@ -596,7 +667,7 @@ if prompt := st.chat_input("Что сделать с таблицей? Напр�
     if st.session_state.tables:
         user_msg += "\n\nДоступные таблицы:\n" + tables_summary(st.session_state.tables, st.session_state.active)
 
-    history = st.session_state.messages[-8:]
+    history = st.session_state.messages[:-1][-8:]
     api_messages = [{"role": "system", "content": SYSTEM_PROMPT}]
     api_messages += [{"role": m["role"], "content": m["content"]} for m in history]
     api_messages.append({"role": "user", "content": user_msg})
@@ -631,28 +702,14 @@ if prompt := st.chat_input("Что сделать с таблицей? Напр�
             if ops:
                 tbl = st.session_state.active
                 add_version(tbl, f"До команды: «{prompt[:60]}»", st.session_state.tables[tbl])
-                st.session_state.undo.append((tbl, st.session_state.tables[tbl].copy()))
+                push_undo(tbl, st.session_state.tables[tbl])
                 st.session_state.view = None
                 new_df, log, extras = apply_ops(st.session_state.tables[tbl], ops,
                                                 st.session_state.tables, locked=lock_schema)
                 before_df = st.session_state.undo[-1][1]
                 st.session_state.tables[tbl] = new_df
                 st.session_state.last_diff = make_diff(before_df, new_df)
-                for ex in extras:
-                    if ex["type"] in ("plot", "describe"):
-                        st.session_state.view = ex
-                    elif ex["type"] == "aggregate":
-                        try:
-                            res = aggregate_result(ex["op"], new_df)
-                            answer += "\n\nКак посчитано:\n" + res.to_string(index=False)
-                        except Exception as e:
-                            cols = ", ".join(map(str, new_df.columns)) or "таблица пуста"
-                            answer += (f"\n\nНе смогла посчитать — колонка не нашлась ({e}). В таблице есть: {cols}. "
-                                       "Назовите колонку точно так, как она записана — и я всё посчитаю.")
-                    elif ex["type"] == "rename_table" and ex.get("to"):
-                        st.session_state.versions[ex["to"]] = st.session_state.versions.pop(tbl, [])
-                        st.session_state.tables[ex["to"]] = st.session_state.tables.pop(tbl)
-                        st.session_state.active = ex["to"]
+                answer = finalize_extras(extras, new_df, answer, tbl)
                 if log:
                     answer += "\n⚠️ " + "; ".join(log)
             st.session_state.messages.append({"role": "assistant", "content": answer})
